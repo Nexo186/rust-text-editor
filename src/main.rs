@@ -1,8 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use eframe::egui;
+use egui::text::CharIndex;
+use egui::{FontData, FontDefinitions, FontFamily, TextBuffer};
 
 const APP_NAME: &str = "Rust Text Editor";
 
@@ -14,12 +18,119 @@ enum PendingAction {
     Quit,
 }
 
+/// Text encoding used by the file currently open.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Encoding {
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl Encoding {
+    fn detect(bytes: &[u8]) -> Self {
+        if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            Self::Utf8Bom
+        } else if bytes.starts_with(&[0xFF, 0xFE]) {
+            Self::Utf16Le
+        } else if bytes.starts_with(&[0xFE, 0xFF]) {
+            Self::Utf16Be
+        } else {
+            Self::Utf8
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Utf8 => "UTF-8",
+            Self::Utf8Bom => "UTF-8 BOM",
+            Self::Utf16Le => "UTF-16 LE",
+            Self::Utf16Be => "UTF-16 BE",
+        }
+    }
+
+    fn decode(self, bytes: &[u8]) -> String {
+        match self {
+            Self::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
+            Self::Utf8Bom => String::from_utf8_lossy(&bytes[3..]).into_owned(),
+            Self::Utf16Le => decode_utf16(&bytes[2..], u16::from_le_bytes),
+            Self::Utf16Be => decode_utf16(&bytes[2..], u16::from_be_bytes),
+        }
+    }
+
+    fn encode(self, text: &str) -> Vec<u8> {
+        match self {
+            Self::Utf8 => text.as_bytes().to_vec(),
+            Self::Utf8Bom => {
+                let mut out = vec![0xEF, 0xBB, 0xBF];
+                out.extend_from_slice(text.as_bytes());
+                out
+            }
+            Self::Utf16Le => encode_utf16(text, [0xFF, 0xFE], u16::to_le_bytes),
+            Self::Utf16Be => encode_utf16(text, [0xFE, 0xFF], u16::to_be_bytes),
+        }
+    }
+}
+
+fn decode_utf16(bytes: &[u8], to_u16: fn([u8; 2]) -> u16) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|chunk| to_u16([chunk[0], chunk[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn encode_utf16(text: &str, bom: [u8; 2], to_bytes: fn(u16) -> [u8; 2]) -> Vec<u8> {
+    let mut out = bom.to_vec();
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&to_bytes(unit));
+    }
+    out
+}
+
+/// Wraps the editor text so a pressed TAB can be inserted as spaces instead of `'\t'`.
+struct TabBuffer<'a> {
+    inner: &'a mut String,
+    tab_width: usize,
+    spaces: bool,
+}
+
+impl TextBuffer for TabBuffer<'_> {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+
+    fn as_str(&self) -> &str {
+        self.inner.as_str()
+    }
+
+    fn insert_text(&mut self, text: &str, char_index: CharIndex) -> usize {
+        if self.spaces && text.contains('\t') {
+            let expanded = text.replace('\t', &" ".repeat(self.tab_width));
+            self.inner.insert_text(&expanded, char_index)
+        } else {
+            self.inner.insert_text(text, char_index)
+        }
+    }
+
+    fn delete_char_range(&mut self, char_range: Range<CharIndex>) {
+        self.inner.delete_char_range(char_range);
+    }
+
+    fn type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<TabBuffer<'static>>()
+    }
+}
+
 struct TextEditorApp {
     text: String,
     path: Option<PathBuf>,
     saved_text: String,
+    encoding: Encoding,
     dark: bool,
     wrap: bool,
+    tab_spaces: bool,
+    tab_width: usize,
     font_size: f32,
     pending: Option<PendingAction>,
     allow_close: bool,
@@ -32,12 +143,16 @@ struct TextEditorApp {
 impl TextEditorApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        install_system_fonts(&cc.egui_ctx);
         Self {
             text: String::new(),
             path: None,
             saved_text: String::new(),
+            encoding: Encoding::Utf8,
             dark: true,
             wrap: true,
+            tab_spaces: true,
+            tab_width: 4,
             font_size: 15.0,
             pending: None,
             allow_close: false,
@@ -68,17 +183,21 @@ impl TextEditorApp {
     fn read_file(&mut self, ctx: &egui::Context, path: PathBuf) {
         match std::fs::read(&path) {
             Ok(bytes) => {
-                self.text = String::from_utf8_lossy(&bytes).into_owned();
+                self.encoding = Encoding::detect(&bytes);
+                self.text = self.encoding.decode(&bytes);
                 self.saved_text = self.text.clone();
                 self.path = Some(path.clone());
-                self.set_status(ctx, format!("Opened {}", path.display()));
+                self.set_status(
+                    ctx,
+                    format!("Opened {} ({})", path.display(), self.encoding.label()),
+                );
             }
             Err(err) => self.set_status(ctx, format!("Open failed: {err}")),
         }
     }
 
     fn save_to(&mut self, ctx: &egui::Context, path: PathBuf) -> bool {
-        match std::fs::write(&path, &self.text) {
+        match std::fs::write(&path, self.encoding.encode(&self.text)) {
             Ok(()) => {
                 self.set_status(ctx, format!("Saved {}", path.display()));
                 self.path = Some(path);
@@ -120,7 +239,10 @@ impl TextEditorApp {
 
     fn open_dialog(&mut self, ctx: &egui::Context) {
         let file = rfd::FileDialog::new()
-            .add_filter("Text files", &["txt", "md", "rs", "toml", "json", "log", "ini", "csv"])
+            .add_filter(
+                "Text files",
+                &["txt", "md", "rs", "toml", "json", "log", "ini", "csv"],
+            )
             .pick_file();
         if let Some(path) = file {
             self.read_file(ctx, path);
@@ -134,6 +256,7 @@ impl TextEditorApp {
                 self.text.clear();
                 self.saved_text.clear();
                 self.path = None;
+                self.encoding = Encoding::Utf8;
             }
             PendingAction::Open => self.open_dialog(ctx),
             PendingAction::OpenPath(path) => self.read_file(ctx, path),
@@ -244,6 +367,18 @@ impl TextEditorApp {
                 ui.checkbox(&mut self.dark, "Dark mode");
                 ui.checkbox(&mut self.wrap, "Word wrap");
                 ui.separator();
+                ui.checkbox(&mut self.tab_spaces, "Tab inserts spaces");
+                ui.horizontal(|ui| {
+                    ui.label("Tab width");
+                    if ui.small_button("-").clicked() {
+                        self.tab_width = self.tab_width.saturating_sub(1).max(1);
+                    }
+                    ui.monospace(self.tab_width.to_string());
+                    if ui.small_button("+").clicked() {
+                        self.tab_width = (self.tab_width + 1).min(16);
+                    }
+                });
+                ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("Font size");
                     if ui.small_button("-").clicked() {
@@ -309,7 +444,12 @@ impl TextEditorApp {
                     (text_width + 32.0).max(ui.available_width())
                 };
 
-                let output = egui::TextEdit::multiline(&mut self.text)
+                let mut buffer = TabBuffer {
+                    inner: &mut self.text,
+                    tab_width: self.tab_width,
+                    spaces: self.tab_spaces,
+                };
+                let output = egui::TextEdit::multiline(&mut buffer)
                     .code_editor()
                     .margin(egui::Margin::ZERO)
                     .desired_width(desired_width)
@@ -321,7 +461,10 @@ impl TextEditorApp {
                 if let Some(range) = output.cursor_range {
                     let before: String = self.text.chars().take(range.primary.index.0).collect();
                     self.line = before.matches('\n').count() + 1;
-                    self.column = before.rsplit('\n').next().map_or(1, |s| s.chars().count() + 1);
+                    self.column = before
+                        .rsplit('\n')
+                        .next()
+                        .map_or(1, |s| s.chars().count() + 1);
                 }
             });
         });
@@ -337,16 +480,26 @@ impl TextEditorApp {
                 ui.label(egui::RichText::new("Untitled").small());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new("UTF-8").small());
+                ui.label(egui::RichText::new(self.encoding.label()).small());
                 ui.separator();
-                ui.label(egui::RichText::new(format!("Ln {}, Col {}", self.line, self.column)).small());
+                ui.label(
+                    egui::RichText::new(format!("Ln {}, Col {}", self.line, self.column)).small(),
+                );
                 ui.separator();
-                ui.label(egui::RichText::new(format!("{} chars", self.text.chars().count())).small());
+                ui.label(
+                    egui::RichText::new(format!("{} chars", self.text.chars().count())).small(),
+                );
                 ui.separator();
-                ui.label(egui::RichText::new(format!("{} lines", self.text.split('\n').count())).small());
+                ui.label(
+                    egui::RichText::new(format!("{} lines", self.text.split('\n').count())).small(),
+                );
                 if self.is_modified() {
                     ui.separator();
-                    ui.label(egui::RichText::new("modified").small().color(ui.visuals().warn_fg_color));
+                    ui.label(
+                        egui::RichText::new("modified")
+                            .small()
+                            .color(ui.visuals().warn_fg_color),
+                    );
                 }
             });
         });
@@ -363,7 +516,10 @@ impl TextEditorApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(format!("Save changes to \"{}\" before continuing?", self.file_name()));
+                ui.label(format!(
+                    "Save changes to \"{}\" before continuing?",
+                    self.file_name()
+                ));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Save").clicked() {
@@ -482,12 +638,63 @@ impl eframe::App for TextEditorApp {
     }
 }
 
+/// Add Windows system fonts as fallbacks so non-Latin text (Arabic, CJK, …) renders.
+fn install_system_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let fonts_dir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("Fonts");
+    let candidates = [
+        ("segoeui.ttf", 0u32),
+        ("msyh.ttc", 0),
+        ("malgun.ttf", 0),
+        ("YuGothM.ttc", 0),
+    ];
+    let mut loaded = Vec::new();
+    for (file, index) in candidates {
+        let Ok(bytes) = std::fs::read(fonts_dir.join(file)) else {
+            continue;
+        };
+        let name = file.to_owned();
+        let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(bytes);
+        fonts
+            .font_data
+            .insert(name.clone(), Arc::new(FontData::from_blob(blob, index)));
+        loaded.push(name);
+    }
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .extend(loaded.iter().cloned());
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn load_icon() -> Option<egui::IconData> {
+    let image = image::load_from_memory(include_bytes!("../assets/icon.png")).ok()?;
+    let rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some(egui::IconData {
+        rgba: rgba.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1100.0, 720.0])
+        .with_min_inner_size([480.0, 320.0])
+        .with_title(APP_NAME);
+    if let Some(icon) = load_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 720.0])
-            .with_min_inner_size([480.0, 320.0])
-            .with_title(APP_NAME),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -495,4 +702,39 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(TextEditorApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoding_round_trip() {
+        let text = "hello\r\nمرحبا שלום 你好 한국어 こんにちは 🦀";
+        for encoding in [
+            Encoding::Utf8,
+            Encoding::Utf8Bom,
+            Encoding::Utf16Le,
+            Encoding::Utf16Be,
+        ] {
+            let bytes = encoding.encode(text);
+            assert_eq!(Encoding::detect(&bytes), encoding);
+            assert_eq!(encoding.decode(&bytes), text);
+        }
+    }
+
+    #[test]
+    fn tab_buffer_expands_tabs() {
+        let mut text = String::from("ab");
+        {
+            let mut buffer = TabBuffer {
+                inner: &mut text,
+                tab_width: 4,
+                spaces: true,
+            };
+            let inserted = buffer.insert_text("\t", CharIndex(1));
+            assert_eq!(inserted, 4);
+        }
+        assert_eq!(text, "a    b");
+    }
 }
