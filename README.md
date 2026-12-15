@@ -37,6 +37,12 @@ cargo run --release
 
 The release executable is at `target/release/rust-text-editor.exe`.
 
+To build, copy the executable to the project root and free the `target` folder in one go:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1
+```
+
 ### Icon
 
 The window/taskbar icon comes from `assets/icon.png` (square PNG, ideally 256×256 or
